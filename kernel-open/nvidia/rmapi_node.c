@@ -3922,7 +3922,78 @@ unpin:
     return st;
 }
 
-static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size)
+/* nvidia_rs dma-buf export of one RM video-memory object range, for callers that found the object
+ * themselves (uvm_node.c: by the CUDA GPU virtual address, through the UVM external mapping). It is
+ * the single-object case of NV_ESC_EXPORT_TO_DMABUF_FD below, authorized the same way: the
+ * memory's client must belong to the RM file the caller passes as rm_fd (or to that file's control
+ * file), or the caller is CAP_SYS_ADMIN. A UVM mapping of the memory is not enough on its own.
+ * Takes nv_rs_rmapi_lock itself (the caller must not hold it). Returns the fd reserved in
+ * `pending` (the caller publishes it once its reply is copied out), or a negative errno with
+ * *status_out set to the NV_STATUS. */
+int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 offset, u64 size,
+                                     bool allow_mmap, u32 *status_out,
+                                     struct nv_rs_dmabuf_pending *pending);
+int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 offset, u64 size,
+                                     bool allow_mmap, u32 *status_out,
+                                     struct nv_rs_dmabuf_pending *pending)
+{
+    struct nv_rs_dmabuf_extents e = { 0 };
+    struct nv_rs_dmabuf_resolved res;
+    struct nv_rs_dmabuf_pin pin;
+    struct nv_rs_rmapi_file *context;
+    struct pci_dev *pdev = NULL;
+    struct dma_buf *dmabuf = NULL;
+    struct file *rm_file;
+    bool admin = capable(CAP_SYS_ADMIN);
+    u64 owner, control_owner = 0;
+    u32 st;
+    int fd;
+
+    *status_out = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
+    if (!size || ((offset | size) & (PAGE_SIZE - 1)))
+        return -EINVAL;
+    rm_file = fget(rm_fd);
+    if (!rm_file)
+        return -EBADF;
+    if (rm_file->f_op != &nv_rs_rmapi_operations && rm_file->f_op != &nv_rs_rmapi_gpu_operations) {
+        fput(rm_file);
+        return -EINVAL;
+    }
+    context = rm_file->private_data;
+    if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
+        fput(rm_file);
+        return -ERESTARTSYS;
+    }
+    owner = context->owner;
+    if (context->control)
+        control_owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
+    st = nv_rs_dmabuf_resolve_one(owner, control_owner, admin, h_client, h_memory, offset, size,
+                                  &e, &pdev, &res, &pin);
+    if (st == 0) {
+        dmabuf = nv_rs_dmabuf_export_create(pdev, res.client_owner, h_client, res.gpu_id, 1,
+                                            size, allow_mmap, e.ext, e.count, &pin, 1);
+        if (IS_ERR(dmabuf)) {
+            st = nv_rs_errno_to_nv_status(PTR_ERR(dmabuf));
+            dmabuf = NULL;
+            nv_rs_dmabuf_unpin_pins_locked(&pin, 1);
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    fput(rm_file);
+    nv_rs_dmabuf_extents_free(&e);
+    if (st != 0) {
+        *status_out = st;
+        return -EINVAL;
+    }
+    fd = nv_rs_dmabuf_reserve_fd(pending, dmabuf);
+    *status_out = fd >= 0 ? 0 : nv_rs_errno_to_nv_status(fd);
+    return fd;
+}
+
+/* The fd of a new dma-buf is only reserved here, in `pending`: the ioctl installs it once the
+ * reply has been copied out. */
+static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
+                                     struct nv_rs_dmabuf_pending *pending)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     struct pci_dev *pdev = NULL;
