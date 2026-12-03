@@ -1329,6 +1329,14 @@ impl GpuNiceTable {
         Some(policy)
     }
 
+    /// Whether `(client, handle)` supports per-channel `0x2080_1210` mode writes (`false` for an
+    /// untracked TSG).
+    pub fn tsg_channel_preempt_supported(&self, client: u32, handle: u32) -> bool {
+        self.tsgs.iter().any(|t| {
+            t.active && t.client == client && t.handle == handle && t.channel_preempt_supported
+        })
+    }
+
     /// Sets whether `(client, handle)` supports per-channel `0x2080_1210` mode writes.
     pub fn set_tsg_channel_preempt_supported(&mut self, client: u32, handle: u32, supported: bool) {
         let mut t = 0usize;
@@ -4130,7 +4138,10 @@ mod tests {
                 1,
             )
             .unwrap();
+        assert!(tbl.tsg_channel_preempt_supported(0xc1d0_0074, 0x10));
         tbl.set_tsg_channel_preempt_supported(0xc1d0_0074, 0x10, false);
+        assert!(!tbl.tsg_channel_preempt_supported(0xc1d0_0074, 0x10));
+        assert!(!tbl.tsg_channel_preempt_supported(0xc1d0_0074, 0x11));
         tbl.confirm_tsg_applied(0xc1d0_0074, 0x10, init);
         let (subdev, _, _) = tbl.attach_channel(0xc1d0_0074, 0x10, 0x30, true).unwrap();
         assert_eq!(subdev, 0);

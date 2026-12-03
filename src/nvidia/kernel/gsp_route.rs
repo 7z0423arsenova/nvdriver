@@ -1799,6 +1799,13 @@ fn post_alloc(
                 if let Some(policy) =
                     crate::rmapi_node::on_tsg_alloc(node, par.gpu, client, object, eng_type)
                 {
+                    // GFXP/CILP need per-context preemption buffers (PREEMPT, SPILL, BETACB,
+                    // PAGEPOOL, RTV) that NVIDIA's kernel-side RM sets up and nvdriver does not:
+                    // after a CILP write GSP-RM refuses the TSG's next compute object
+                    // (NV_ERR_INSUFFICIENT_RESOURCES) and GFXP is refused outright. Keep the
+                    // channels at WFI, as on the pre-GSP path; interleave and timeslice still apply.
+                    node.gpu_nice
+                        .set_tsg_channel_preempt_supported(client, object, false);
                     let (sched_outcome, _, _) =
                         apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
                     if sched_outcome == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied {
@@ -1843,7 +1850,10 @@ fn post_alloc(
                                 node.gpu_nice.set_tsg_subdevice(client, tsg, resolved);
                                 subdev = resolved;
                             }
-                            if subdev != 0 && chan == parent {
+                            if subdev != 0
+                                && chan == parent
+                                && node.gpu_nice.tsg_channel_preempt_supported(client, tsg)
+                            {
                                 let cur = node.gpu_nice.channel_preempt_state(client, chan);
                                 let (gfx_res, compute_res, _) = apply_channel_preempt_mode_ga10x(
                                     g,
